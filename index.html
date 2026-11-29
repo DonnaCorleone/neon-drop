@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Неоновый Спуск</title>
+  <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    body, html { width: 100%; height: 100%; overflow: hidden; background: #0b0c10; font-family: 'Segoe UI', Roboto, sans-serif; color: #fff; }
+    canvas { display: block; width: 100%; height: 100%; }
+    #ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: flex; flex-direction: column; justify-content: space-between; padding: 20px; }
+    .hud { display: flex; justify-content: space-between; align-items: center; font-size: 20px; font-weight: bold; text-shadow: 0 2px 8px rgba(0,255,204,0.4); }
+    .score-box { background: rgba(255,255,255,0.08); padding: 8px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15); }
+    .overlay { position: absolute; inset: 0; background: rgba(11, 12, 16, 0.85); backdrop-filter: blur(6px); display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: auto; text-align: center; padding: 24px; transition: opacity 0.25s; }
+    .hidden { opacity: 0; pointer-events: none; }
+    h1 { font-size: 36px; margin-bottom: 10px; background: linear-gradient(90deg, #00f2fe, #4facfe); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    p { color: #a0aab5; margin-bottom: 24px; max-width: 320px; line-height: 1.4; }
+    .btn { background: linear-gradient(135deg, #00c6ff, #0072ff); border: none; color: #fff; font-size: 18px; font-weight: bold; padding: 14px 32px; border-radius: 30px; cursor: pointer; box-shadow: 0 6px 20px rgba(0, 114, 255, 0.45); margin: 8px; transition: transform 0.1s; width: 260px; }
+    .btn:active { transform: scale(0.96); }
+    .btn-reward { background: linear-gradient(135deg, #f7971e, #ffd200); color: #111; box-shadow: 0 6px 20px rgba(255, 210, 0, 0.4); }
+  </style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<div id="ui">
+  <div class="hud">
+    <div class="score-box">Счёт: <span id="score">0</span></div>
+    <div class="score-box">Рекорд: <span id="best">0</span></div>
+  </div>
+</div>
+
+<div id="start-screen" class="overlay">
+  <h1>НЕОНОВЫЙ СПУСК</h1>
+  <p>Удерживайте палец или кнопку мыши, чтобы пробивать синие блоки. Избегайте красных ловушек!</p>
+  <button class="btn" id="btn-play">ИГРАТЬ</button>
+</div>
+
+<div id="gameover-screen" class="overlay hidden">
+  <h1>ИГРА ОКОНЧЕНА</h1>
+  <p>Ваш результат: <strong id="final-score" style="color:#fff">0</strong></p>
+  <button class="btn btn-reward" id="btn-revive">🎬 Продолжить (Реклама)</button>
+  <button class="btn" id="btn-restart">Заново</button>
+</div>
+
+<script>
+  let canRevive = true;
+
+  if (typeof vkBridge !== 'undefined') {
+    vkBridge.send('VKWebAppInit').catch(err => console.log('Локальный запуск:', err));
+  }
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let W, H;
+
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  function playTone(freq, type = 'sine', duration = 0.08) {
+    if (document.hidden) return;
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    gain.gain.setValueAtTime(0.12, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + duration);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && audioCtx.state === 'running') {
+      audioCtx.suspend();
+    } else if (!document.hidden && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  });
+
+  let state = 'MENU';
+  let score = 0;
+  let best = Number(localStorage.getItem('neon_drop_best') || 0);
+  let isPressing = false;
+  let platforms = [];
+  let particles = [];
+  let combo = 0;
+
+  const ball = { x: 0, y: 0, r: 16, vy: 0 };
+  document.getElementById('best').textContent = best;
+
+  function createPlatform(y, safe = false) {
+    const numSegments = 6;
+    const dangerCount = safe ? 0 : Math.min(3, 1 + Math.floor(score / 40));
+    const types = Array(numSegments).fill('safe');
+    if (!safe) {
+      let placed = 0;
+      while (placed < dangerCount) {
+        const idx = Math.floor(Math.random() * numSegments);
+        if (types[idx] === 'safe') {
+          types[idx] = 'danger';
+          placed++;
+        }
+      }
+    }
+    return {
+      y,
+      angle: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() > 0.5 ? 1 : -1) * (0.018 + Math.min(0.03, score * 0.0002)),
+      types
+    };
+  }
+
+  function initGame(keepScore = false) {
+    if (!keepScore) {
+      score = 0;
+      canRevive = true;
+    }
+    combo = 0;
+    ball.x = W / 2;
+    ball.y = H * 0.28;
+    ball.vy = 0;
+    platforms = [];
+    particles = [];
+    for (let i = 0; i < 7; i++) {
+      platforms.push(createPlatform(H * 0.5 + i * 130, i < 2));
+    }
+    updateScoreUI();
+  }
+
+  function updateScoreUI() {
+    document.getElementById('score').textContent = score;
+    if (score > best) {
+      best = score;
+      localStorage.setItem('neon_drop_best', best);
+      document.getElementById('best').textContent = best;
+    }
+  }
+
+  function spawnParticles(x, y, color) {
+    for (let i = 0; i < 14; i++) {
+      particles.push({
+        x, y,
+        vx: (Math.random() - 0.5) * 9,
+        vy: (Math.random() - 0.5) * 9,
+        life: 1,
+        color
+      });
+    }
+  }
+
+  const startPress = (e) => { if (e.target.tagName !== 'BUTTON') isPressing = true; };
+  const endPress = () => { isPressing = false; };
+  window.addEventListener('mousedown', startPress);
+  window.addEventListener('mouseup', endPress);
+  window.addEventListener('touchstart', startPress, { passive: true });
+  window.addEventListener('touchend', endPress);
+
+  document.getElementById('btn-play').onclick = () => {
+    document.getElementById('start-screen').classList.add('hidden');
+    initGame(false);
+    state = 'PLAY';
+  };
+
+  document.getElementById('btn-restart').onclick = () => {
+    const startNew = () => {
+      document.getElementById('gameover-screen').classList.add('hidden');
+      initGame(false);
+      state = 'PLAY';
+    };
+    if (typeof vkBridge !== 'undefined') {
+      vkBridge.send('VKWebAppShowNativeAds', { ad_format: 'interstitial' })
+        .then(startNew)
+        .catch(startNew);
+    } else {
+      startNew();
+    }
+  };
+
+  document.getElementById('btn-revive').onclick = () => {
+    const revivePlayer = () => {
+      canRevive = false;
+      document.getElementById('gameover-screen').classList.add('hidden');
+      platforms.forEach((p, i) => { if (i < 2) p.types.fill('safe'); });
+      ball.y = H * 0.28;
+      ball.vy = 0;
+      state = 'PLAY';
+    };
+    if (typeof vkBridge !== 'undefined') {
+      vkBridge.send('VKWebAppShowNativeAds', { ad_format: 'reward' })
+        .then(data => {
+          if (data.result) revivePlayer();
+        })
+        .catch(revivePlayer);
+    } else {
+      revivePlayer();
+    }
+  };
+
+  function gameOver() {
+    state = 'OVER';
+    isPressing = false;
+    playTone(130, 'sawtooth', 0.3);
+    spawnParticles(ball.x, ball.y, '#ff2a5f');
+    document.getElementById('final-score').textContent = score;
+    document.getElementById('btn-revive').style.display = canRevive ? 'inline-block' : 'none';
+    document.getElementById('gameover-screen').classList.remove('hidden');
+  }
+
+  function update() {
+    if (state === 'PLAY') {
+      if (isPressing) {
+        const fallSpeed = 11 + Math.min(6, combo * 0.5);
+        platforms.forEach(p => { p.y -= fallSpeed; p.angle += p.rotSpeed; });
+
+        const top = platforms[0];
+        if (top && top.y <= ball.y + ball.r) {
+          const shift = Math.floor(((top.angle % (Math.PI * 2)) + Math.PI * 2) / (Math.PI * 2) * 6) % 6;
+          const hitIndex = (2 + shift) % 6;
+
+          if (top.types[hitIndex] === 'danger' && combo < 5) {
+            gameOver();
+            return;
+          } else {
+            combo++;
+            score += combo >= 5 ? 3 : 1;
+            updateScoreUI();
+            playTone(300 + Math.min(500, combo * 45), 'triangle', 0.07);
+            spawnParticles(ball.x, top.y, combo >= 5 ? '#ffd200' : '#00f2fe');
+            platforms.shift();
+            const lastY = platforms[platforms.length - 1].y;
+            platforms.push(createPlatform(lastY + 130));
+          }
+        }
+      } else {
+        combo = 0;
+        platforms.forEach(p => { p.angle += p.rotSpeed; });
+        ball.vy += 0.55;
+        ball.y += ball.vy;
+
+        const top = platforms[0];
+        if (top && ball.y + ball.r >= top.y && ball.vy > 0) {
+          ball.y = top.y - ball.r;
+          ball.vy = -10.5;
+          playTone(220, 'sine', 0.06);
+        }
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.x += pt.vx;
+      pt.y += pt.vy;
+      pt.life -= 0.04;
+      if (pt.life <= 0) particles.splice(i, 1);
+    }
+  }
+
+  function draw() {
+    ctx.fillStyle = '#0b0c10';
+    ctx.fillRect(0, 0, W, H);
+
+    const platformWidth = Math.min(280, W * 0.72);
+    const segW = platformWidth / 6;
+    const startX = (W - platformWidth) / 2;
+
+    platforms.forEach(p => {
+      const shift = Math.floor(((p.angle % (Math.PI * 2)) + Math.PI * 2) / (Math.PI * 2) * 6) % 6;
+      for (let i = 0; i < 6; i++) {
+        const type = p.types[(i + shift) % 6];
+        ctx.fillStyle = type === 'danger' ? '#ff2a5f' : '#00d2ff';
+        ctx.beginPath();
+        ctx.roundRect(startX + i * segW + 2, p.y, segW - 4, 18, 6);
+        ctx.fill();
+      }
+    });
+
+    if (state !== 'OVER') {
+      ctx.save();
+      ctx.shadowBlur = 18;
+      ctx.shadowColor = combo >= 5 ? '#ffd200' : '#00f2fe';
+      ctx.fillStyle = combo >= 5 ? '#ffd200' : '#ffffff';
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    particles.forEach(pt => {
+      ctx.globalAlpha = Math.max(0, pt.life);
+      ctx.fillStyle = pt.color;
+      ctx.fillRect(pt.x, pt.y, 6, 6);
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+  loop();
+</script>
+</body>
+</html>
